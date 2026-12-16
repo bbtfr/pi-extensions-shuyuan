@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, SessionEntry, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { readConfig, saveConfig } from "./src/config.ts";
 import { exportRulesFile, readRulesFile, resolveRulesFilePath } from "./src/transfer.ts";
-import { matchesRules, policyKey, providerRetryAfter, retryDelay, waitForRetry } from "./src/rules.ts";
+import { matchRuleIndex, policyKey, providerRetryAfter, retryDelay, waitForRetry } from "./src/rules.ts";
 
 export const RECOVERY_ENTRY = "pi-error-retry.recovery";
 export const CONTINUE_MESSAGE =
@@ -20,6 +20,7 @@ interface RetryRecord {
 	messageEntryId: string;
 	delayMs: number;
 	errorMessage: string;
+	maxAttempts?: number;
 }
 
 export function previousRetry(branch: SessionEntry[], key: string, provider: string, model: string): RetryRecord | undefined {
@@ -75,7 +76,10 @@ export function registerErrorRetry(pi: ExtensionAPI, configPath: string): void {
 			if (!signal.aborted) ctx.abort();
 		};
 		cancellation.addEventListener("abort", cancel, { once: true });
-		ctx.ui.setStatus("error-retry", `无限重试 #${record.retry}，等待 ${(record.delayMs / 1000).toFixed(1)} 秒`);
+		const retryLabel = record.maxAttempts !== undefined
+			? `有限重试 #${record.retry}/${record.maxAttempts}`
+			: `无限重试 #${record.retry}`;
+		ctx.ui.setStatus("error-retry", `${retryLabel}，等待 ${(record.delayMs / 1000).toFixed(1)} 秒`);
 		try {
 			// 最终边界没有运行信号：把等待放到下一次 agent_start，才能被标准停止按钮取消。
 			if (!await waitForRetry(record.delayMs, cancellation)) return;
@@ -121,9 +125,13 @@ export function registerErrorRetry(pi: ExtensionAPI, configPath: string): void {
 		// 内置有限重试与溢出恢复先行；已被其他恢复省略的失败不再接管。
 		if (!event.context.contextEntries.some((entry) => entry.sourceEntry.id === turn.messageEntryId)) return;
 		let key: string;
+		let maxAttempts: number | undefined;
 		try {
 			const { config } = readConfig(configPath);
-			if (!config.rules.length || !matchesRules(config.rules, message.errorMessage ?? "")) return;
+			if (!config.rules.length) return;
+			const matchedIndex = matchRuleIndex(config.rules, message.errorMessage ?? "");
+			if (matchedIndex < 0) return;
+			maxAttempts = config.rules[matchedIndex]!.max_attempts;
 			key = policyKey(config.rules);
 		} catch (error) {
 			ctx.ui.notify(`错误重试未接管：${error instanceof Error ? error.message : String(error)}`, "warning");
@@ -131,10 +139,13 @@ export function registerErrorRetry(pi: ExtensionAPI, configPath: string): void {
 		}
 		const previous = previousRetry(ctx.sessionManager.getBranch(), key, message.provider, message.model);
 		const retry = (previous?.retry ?? 0) + 1;
+		// 规则带 max_attempts 时仅兜底有限次（如网关偶发 401），超限后放行原生 error 结束回合。
+		if (maxAttempts !== undefined && retry > maxAttempts) return;
 		const record: RetryRecord = {
 			kind: "retry", retryId: previous?.retryId ?? randomUUID(), retry, policyKey: key,
 			provider: message.provider, model: message.model, messageEntryId: turn.messageEntryId,
 			delayMs: retryDelay(retry, lastTurn?.responseDelay), errorMessage: message.errorMessage ?? "",
+			...(maxAttempts === undefined ? {} : { maxAttempts }),
 		};
 		pendingRetry = record;
 		// 追加省略记录而非删除历史；原失败及用量保留，模型上下文回到失败前的请求。

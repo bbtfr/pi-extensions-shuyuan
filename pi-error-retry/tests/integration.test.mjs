@@ -431,3 +431,26 @@ test("真实 Pi SDK 派发导入导出命令不调用模型，导入后的下一
 	assert.equal(recovery(f.session, "retry").length, 1);
 	assert.deepEqual(f.errors, []);
 });
+
+test("真实 Pi SDK：规则 max_attempts=10 时仅重试 10 次，第 11 次失败放行原生 error 不再省略", async (t) => {
+	const f = await fixture(
+		t,
+		(n) => (n <= 11
+			? { stopReason: "error", errorMessage: "401 Invalid Authentication", text: "" }
+			: { text: "不应到达" }),
+		{ rules: [{ mode: "contains", pattern: "Invalid Authentication", max_attempts: 10 }] },
+	);
+	await f.session.prompt("原始任务");
+	// 1 次原始请求 + 10 次重试 = 11 次请求；第 11 次失败不再接管。
+	assert.equal(f.requests.length, 11);
+	for (const request of f.requests) assert.deepEqual(request, f.requests[0]);
+	const records = recovery(f.session, "retry");
+	assert.equal(records.length, 10);
+	assert.deepEqual(records.map((entry) => entry.data.retry), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+	assert.ok(records.every((entry) => entry.data.maxAttempts === 10));
+	assert.equal(recovery(f.session, "retry-started").length, 10);
+	const lastAssistant = f.session.messages.filter((m) => m.role === "assistant").at(-1);
+	assert.equal(lastAssistant?.stopReason, "error");
+	assert.equal(lastAssistant?.errorMessage, "401 Invalid Authentication");
+	assert.deepEqual(f.errors, []);
+});

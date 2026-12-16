@@ -1,8 +1,8 @@
 import { Script, createContext } from "node:vm";
 
 export type RetryRule =
-	| { mode: "contains"; pattern: string }
-	| { mode: "regex"; pattern: string; flags?: string };
+	| { mode: "contains"; pattern: string; max_attempts?: number }
+	| { mode: "regex"; pattern: string; flags?: string; max_attempts?: number };
 
 export interface RetryConfig {
 	rules: RetryRule[];
@@ -32,15 +32,20 @@ export function validateConfig(value: unknown): RetryConfig {
 		const prefix = `规则 ${index + 1}：`;
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${prefix}必须是对象`);
 		const rule = value as Record<string, unknown>;
-		if (Object.keys(rule).some((key) => !["mode", "pattern", "flags"].includes(key))) {
-			throw new Error(`${prefix}仅接受 mode、pattern、flags`);
+		if (Object.keys(rule).some((key) => !["mode", "pattern", "flags", "max_attempts"].includes(key))) {
+			throw new Error(`${prefix}仅接受 mode、pattern、flags、max_attempts`);
 		}
 		if (typeof rule.pattern !== "string" || !/\S/.test(rule.pattern)) {
 			throw new Error(`${prefix}pattern 不能为空`);
 		}
+		if (rule.max_attempts !== undefined &&
+			(!Number.isSafeInteger(rule.max_attempts) || (rule.max_attempts as number) < 1)) {
+			throw new Error(`${prefix}max_attempts 必须是 >= 1 的整数`);
+		}
+		const cap = rule.max_attempts === undefined ? {} : { max_attempts: rule.max_attempts as number };
 		if (rule.mode === "contains") {
 			if (rule.flags !== undefined) throw new Error(`${prefix}contains 不接受 flags`);
-			return { mode: "contains", pattern: rule.pattern };
+			return { mode: "contains", pattern: rule.pattern, ...cap };
 		}
 		if (rule.mode !== "regex") throw new Error(`${prefix}mode 必须是 contains 或 regex`);
 		if (rule.flags !== undefined && (typeof rule.flags !== "string" || !/^[imsu]*$/.test(rule.flags))) {
@@ -52,7 +57,7 @@ export function validateConfig(value: unknown): RetryConfig {
 		} catch (error) {
 			throw new Error(`${prefix}${error instanceof Error ? error.message : String(error)}`);
 		}
-		return { mode: "regex", pattern: rule.pattern, ...(flags === undefined ? {} : { flags }) };
+		return { mode: "regex", pattern: rule.pattern, ...(flags === undefined ? {} : { flags }), ...cap };
 	});
 	return { rules };
 }
@@ -60,18 +65,28 @@ export function validateConfig(value: unknown): RetryConfig {
 export function policyKey(rules: RetryRule[]): string {
 	// OR 规则的排序、重复项和正则标志顺序不改变策略；有效空白不能丢失。
 	const normalized = rules.map((rule) => JSON.stringify(rule.mode === "contains"
-		? rule
-		: { mode: rule.mode, pattern: rule.pattern, flags: new RegExp(rule.pattern, rule.flags).flags }));
+		? { ...rule, max_attempts: rule.max_attempts ?? null }
+		: {
+			mode: rule.mode,
+			pattern: rule.pattern,
+			flags: new RegExp(rule.pattern, rule.flags).flags,
+			max_attempts: rule.max_attempts ?? null,
+		}));
 	return JSON.stringify(["pi-error-retry", 1, [...new Set(normalized)].sort()]);
 }
 
-const matchScript = new Script(`rules.some(rule => rule.mode === "contains"
+const matchIndexScript = new Script(`rules.findIndex(rule => rule.mode === "contains"
 	? message.includes(rule.pattern)
 	: new RegExp(rule.pattern, rule.flags).test(message))`);
 
-export function matchesRules(rules: RetryRule[], message: string): boolean {
+/** 返回第一条命中规则的下标（未命中为 -1），供调用方读取该规则的 max_attempts。 */
+export function matchRuleIndex(rules: RetryRule[], message: string): number {
 	// 整组规则共享 25ms 预算；异常由调用方交回 Pi，不把超时当成命中。
-	return matchScript.runInContext(createContext({ rules, message }), { timeout: 25 }) === true;
+	return matchIndexScript.runInContext(createContext({ rules, message }), { timeout: 25 });
+}
+
+export function matchesRules(rules: RetryRule[], message: string): boolean {
+	return matchRuleIndex(rules, message) >= 0;
 }
 
 export function retryDelay(retry: number, providerDelay?: number, random = Math.random): number {

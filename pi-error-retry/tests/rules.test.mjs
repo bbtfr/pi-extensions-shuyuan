@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readConfig, saveConfig } from "../src/config.ts";
-import { DEFAULT_RULES, matchesRules, policyKey, providerRetryAfter, retryDelay, validateConfig, waitForRetry } from "../src/rules.ts";
+import { DEFAULT_RULES, matchRuleIndex, matchesRules, policyKey, providerRetryAfter, retryDelay, validateConfig, waitForRetry } from "../src/rules.ts";
 
 function temporary(t) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-error-retry-rules-"));
@@ -108,4 +108,26 @@ test("非法文件不降级成默认规则，外部有效修改下一次读取�
 	assert.throws(() => readConfig(path));
 	writeFileSync(path, '{"rules":[]}');
 	assert.deepEqual(readConfig(path).config.rules, []);
+});
+
+test("规则级 max_attempts 校验、命中下标与策略键隔离", () => {
+	const rules = validateConfig({
+		rules: [
+			{ mode: "contains", pattern: "Invalid Authentication", max_attempts: 10 },
+			{ mode: "regex", pattern: "^502\\s", flags: "i" },
+		],
+	}).rules;
+	assert.equal(rules[0].max_attempts, 10);
+	assert.equal(rules[1].max_attempts, undefined);
+	assert.equal(matchRuleIndex(rules, "upstream API error (401): Invalid Authentication"), 0);
+	assert.equal(matchRuleIndex(rules, "502 Bad Gateway"), 1);
+	assert.equal(matchRuleIndex(rules, "404 service not found"), -1);
+	assert.ok(matchesRules(rules, "Invalid Authentication"));
+	assert.notEqual(
+		policyKey([{ mode: "contains", pattern: "x", max_attempts: 10 }]),
+		policyKey([{ mode: "contains", pattern: "x" }]),
+	);
+	for (const bad of [0, -1, 1.5, "10", null]) {
+		assert.throws(() => validateConfig({ rules: [{ mode: "contains", pattern: "x", max_attempts: bad }] }), /max_attempts/);
+	}
 });
